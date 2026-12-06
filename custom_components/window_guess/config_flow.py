@@ -10,11 +10,15 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
+    CONF_CLOSE_FACTOR,
+    CONF_HALF_FACTOR,
     CONF_HUMIDITY_SENSORS,
     CONF_HUMIDITY_THRESHOLD,
     CONF_TEMP_THRESHOLD,
     CONF_TEMPERATURE_SENSORS,
     CONF_WINDOW_MINUTES,
+    DEFAULT_CLOSE_FACTOR,
+    DEFAULT_HALF_FACTOR,
     DEFAULT_HUMIDITY_THRESHOLD,
     DEFAULT_TEMP_THRESHOLD,
     DEFAULT_WINDOW_MINUTES,
@@ -31,12 +35,11 @@ def _sensor_selector(device_class: str) -> selector.EntitySelector:
 
 
 def _tuning_schema(defaults: dict) -> dict:
-    num = lambda lo, hi, step, unit: selector.NumberSelector(  # noqa: E731
-        selector.NumberSelectorConfig(
-            min=lo, max=hi, step=step, unit_of_measurement=unit,
-            mode=selector.NumberSelectorMode.BOX,
-        )
-    )
+    def num(lo, hi, step, unit=None):
+        cfg = {"min": lo, "max": hi, "step": step, "mode": selector.NumberSelectorMode.BOX}
+        if unit:  # the selector rejects unit_of_measurement=None
+            cfg["unit_of_measurement"] = unit
+        return selector.NumberSelector(selector.NumberSelectorConfig(**cfg))
     return {
         vol.Required(
             CONF_WINDOW_MINUTES,
@@ -50,6 +53,14 @@ def _tuning_schema(defaults: dict) -> dict:
             CONF_HUMIDITY_THRESHOLD,
             default=defaults.get(CONF_HUMIDITY_THRESHOLD, DEFAULT_HUMIDITY_THRESHOLD),
         ): num(0.1, 30, 0.1, "g/m³/h"),
+        vol.Required(
+            CONF_HALF_FACTOR,
+            default=defaults.get(CONF_HALF_FACTOR, DEFAULT_HALF_FACTOR),
+        ): num(0.1, 1, 0.01),
+        vol.Required(
+            CONF_CLOSE_FACTOR,
+            default=defaults.get(CONF_CLOSE_FACTOR, DEFAULT_CLOSE_FACTOR),
+        ): num(0.05, 1, 0.01),
     }
 
 

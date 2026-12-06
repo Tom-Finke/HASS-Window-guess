@@ -10,7 +10,16 @@
           "humidity_sensors": "Humidity sensors (optional)",
           "window_minutes": "Look-back window",
           "temp_threshold": "Temperature drop threshold",
-          "humidity_threshold": "Absolute humidity drop threshold"
+          "humidity_threshold": "Absolute humidity drop threshold",
+          "half_factor": "Humidity-confirmed factor",
+          "close_factor": "Close factor"
+        },
+        "data_description": {
+          "window_minutes": "Minutes over which the rates of change are computed. Slow sensors need a longer window.",
+          "temp_threshold": "Temperature drop in °C/h that marks the window as open. After enough events, the 'Threshold suggestion' sensor proposes a value.",
+          "humidity_threshold": "Absolute humidity drop in g/m³/h that confirms a weaker temperature drop.",
+          "half_factor": "Share of the temperature threshold that is enough when humidity drops too (default 0.5).",
+          "close_factor": "The window counts as closed once the temperature drop is slower than this share of the threshold (default 0.33)."
         }
       }
     },
@@ -26,7 +35,16 @@
           "humidity_sensors": "Humidity sensors (optional)",
           "window_minutes": "Look-back window",
           "temp_threshold": "Temperature drop threshold",
-          "humidity_threshold": "Absolute humidity drop threshold"
+          "humidity_threshold": "Absolute humidity drop threshold",
+          "half_factor": "Humidity-confirmed factor",
+          "close_factor": "Close factor"
+        },
+        "data_description": {
+          "window_minutes": "Minutes over which the rates of change are computed. Slow sensors need a longer window.",
+          "temp_threshold": "Temperature drop in °C/h that marks the window as open. After enough events, the 'Threshold suggestion' sensor proposes a value.",
+          "humidity_threshold": "Absolute humidity drop in g/m³/h that confirms a weaker temperature drop.",
+          "half_factor": "Share of the temperature threshold that is enough when humidity drops too (default 0.5).",
+          "close_factor": "The window counts as closed once the temperature drop is slower than this share of the threshold (default 0.33)."
         }
       }
     },

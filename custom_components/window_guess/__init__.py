@@ -8,12 +8,13 @@ from homeassistant.core import HomeAssistant
 from .const import DOMAIN
 from .manager import WindowGuessManager
 
-PLATFORMS = ["binary_sensor", "sensor"]
+PLATFORMS = ["binary_sensor", "button", "sensor"]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     manager = WindowGuessManager(hass, entry)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = manager
+    await manager.async_load_events()
     await manager.async_load_history()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     manager.async_start()
@@ -28,5 +29,7 @@ async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if ok:
-        hass.data[DOMAIN].pop(entry.entry_id).async_stop()
+        manager = hass.data[DOMAIN].pop(entry.entry_id)
+        manager.async_stop()
+        await manager.async_flush()
     return ok

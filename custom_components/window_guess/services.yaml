@@ -1,0 +1,30 @@
+label_event:
+  name: Label event
+  description: Mark a detected window event as correct or false so the threshold suggestion can learn from it.
+  target:
+    entity:
+      integration: window_guess
+      domain: sensor
+  fields:
+    label:
+      name: Label
+      required: true
+      selector:
+        select:
+          options:
+            - "correct"
+            - "false"
+    event_start:
+      name: Event start
+      description: Start timestamp of the event (see the last_event attribute). Defaults to the latest event.
+      required: false
+      selector:
+        text:
+
+reset_events:
+  name: Reset events
+  description: Delete all recorded events and start collecting again.
+  target:
+    entity:
+      integration: window_guess
+      domain: sensor

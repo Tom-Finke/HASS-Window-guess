@@ -16,17 +16,25 @@ from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .analysis import LABEL_CORRECT, LABEL_FALSE, Suggestion, WindowEvent, suggest
 from .const import (
+    CONF_CLOSE_FACTOR,
+    CONF_HALF_FACTOR,
     CONF_HUMIDITY_SENSORS,
     CONF_HUMIDITY_THRESHOLD,
     CONF_TEMP_THRESHOLD,
     CONF_TEMPERATURE_SENSORS,
     CONF_WINDOW_MINUTES,
+    DEFAULT_CLOSE_FACTOR,
+    DEFAULT_HALF_FACTOR,
     DEFAULT_HUMIDITY_THRESHOLD,
     DEFAULT_TEMP_THRESHOLD,
     DEFAULT_WINDOW_MINUTES,
+    DOMAIN,
+    MAX_EVENTS,
     MIN_SPAN_SECONDS,
 )
 
@@ -60,6 +68,8 @@ class WindowGuessManager:
         self.hum_threshold: float = cfg.get(
             CONF_HUMIDITY_THRESHOLD, DEFAULT_HUMIDITY_THRESHOLD
         )
+        self.half_factor: float = cfg.get(CONF_HALF_FACTOR, DEFAULT_HALF_FACTOR)
+        self.close_factor: float = cfg.get(CONF_CLOSE_FACTOR, DEFAULT_CLOSE_FACTOR)
 
         # (timestamp, temp °C, absolute humidity g/m³ | None)
         self._samples: deque[tuple] = deque()
@@ -67,8 +77,119 @@ class WindowGuessManager:
         self.hum_rate: float | None = None  # g/m³/h
         self.is_open: bool = False
 
+        # recorded open->close cycles and the threshold suggestion derived from them
+        self.events: list[WindowEvent] = []
+        self.suggestion: Suggestion = suggest(
+            [], self._current_thresholds()
+        )
+        self._store: Store = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.events")
+        self._current: WindowEvent | None = None
+        self._current_start: datetime | None = None
+        self._current_start_temp: float | None = None
+
         self._listeners: list[Callable[[], None]] = []
         self._unsubs: list[Callable[[], None]] = []
+
+    # --- event log & suggestions ----------------------------------------
+    def _current_thresholds(self) -> dict[str, float]:
+        return {
+            CONF_TEMP_THRESHOLD: self.temp_threshold,
+            CONF_HUMIDITY_THRESHOLD: self.hum_threshold,
+        }
+
+    async def async_load_events(self) -> None:
+        data = await self._store.async_load()
+        for item in (data or {}).get("events", []):
+            try:
+                self.events.append(WindowEvent.from_dict(item))
+            except (TypeError, ValueError):
+                _LOGGER.debug("Skipping unreadable stored event: %s", item)
+        self._reanalyze()
+
+    def _serialize(self) -> dict:
+        return {"events": [e.to_dict() for e in self.events]}
+
+    def _reanalyze(self) -> None:
+        self.suggestion = suggest(self.events, self._current_thresholds())
+
+    async def async_flush(self) -> None:
+        await self._store.async_save(self._serialize())
+
+    @callback
+    def _events_changed(self) -> None:
+        self._reanalyze()
+        self._store.async_delay_save(self._serialize, 5)
+        for cb in list(self._listeners):
+            cb()
+
+    @callback
+    def async_label_event(self, label: str | None, start: str | None = None) -> bool:
+        """Label the event starting at `start` (default: the latest one)."""
+        if label not in (None, LABEL_CORRECT, LABEL_FALSE):
+            raise ValueError(f"Unknown label {label!r}")
+        if not self.events:
+            return False
+        event = self.events[-1]
+        if start is not None:
+            event = next((e for e in self.events if e.start == start), None)
+            if event is None:
+                return False
+        event.label = label
+        self._events_changed()
+        return True
+
+    @callback
+    def async_reset_events(self) -> None:
+        self.events.clear()
+        self._events_changed()
+
+    async def async_apply_suggestion(self) -> bool:
+        """Write the suggested values to the entry options (reloads the entry)."""
+        if not self.suggestion.values:
+            return False
+        await self.async_flush()  # the reload creates a new manager that reads the store
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            options={**self.entry.data, **self.entry.options, **self.suggestion.values},
+        )
+        return True
+
+    def _track_event(
+        self, now: datetime, temp: float | None, was_open: bool
+    ) -> None:
+        if self.is_open and not was_open:
+            trigger = "temp" if self.temp_rate <= -self.temp_threshold else "temp+hum"
+            self._current = WindowEvent(
+                start=now.isoformat(),
+                end=None,
+                peak_temp_rate=self.temp_rate,
+                peak_hum_rate=self.hum_rate,
+                temp_drop=0.0,
+                duration_s=0.0,
+                trigger=trigger,
+            )
+            self._current_start = now
+            self._current_start_temp = temp
+        elif self._current is None:
+            return
+        elif self.is_open:
+            ev = self._current
+            if self.temp_rate is not None and self.temp_rate < ev.peak_temp_rate:
+                ev.peak_temp_rate = self.temp_rate
+            if self.hum_rate is not None and (
+                ev.peak_hum_rate is None or self.hum_rate < ev.peak_hum_rate
+            ):
+                ev.peak_hum_rate = self.hum_rate
+            if temp is not None and self._current_start_temp is not None:
+                ev.temp_drop = max(ev.temp_drop, self._current_start_temp - temp)
+        elif was_open:
+            ev = self._current
+            ev.end = now.isoformat()
+            ev.duration_s = (now - self._current_start).total_seconds()
+            self.events.append(ev)
+            del self.events[:-MAX_EVENTS]
+            self._current = None
+            self._events_changed()
 
     # --- lifecycle -------------------------------------------------------
     @callback
@@ -127,11 +248,17 @@ class WindowGuessManager:
     def _update(self) -> None:
         temp = self._read_live(self.temp_entities)
         hum = self._read_live(self.hum_entities) if self.hum_entities else None
-        self._step(dt_util.utcnow(), temp, hum)
+        self._step(dt_util.utcnow(), temp, hum, record=True)
         for cb in list(self._listeners):
             cb()
 
-    def _step(self, now: datetime, temp: float | None, hum: float | None) -> None:
+    def _step(
+        self,
+        now: datetime,
+        temp: float | None,
+        hum: float | None,
+        record: bool = False,
+    ) -> None:
         """Add one sample taken at `now`, recompute rates and the open/closed state."""
         if temp is not None:
             ah = absolute_humidity(temp, hum) if hum is not None else None
@@ -151,7 +278,10 @@ class WindowGuessManager:
                 if first[2] is not None and last[2] is not None:
                     self.hum_rate = (last[2] - first[2]) / hours
 
+        was_open = self.is_open
         self._decide()
+        if record:
+            self._track_event(now, temp, was_open)
 
     # --- history backfill ------------------------------------------------
     async def async_load_history(self) -> None:
@@ -220,9 +350,9 @@ class WindowGuessManager:
 
         if not self.is_open:
             # Strong temperature drop, or a moderate one confirmed by humidity drop.
-            if self.temp_rate <= -t_thr or (self.temp_rate <= -t_thr / 2 and hum_drop):
+            if self.temp_rate <= -t_thr or (self.temp_rate <= -t_thr * self.half_factor and hum_drop):
                 self.is_open = True
         else:
             # Hysteresis: close once the temperature has stopped falling noticeably.
-            if self.temp_rate > -t_thr / 3 and not hum_drop:
+            if self.temp_rate > -t_thr * self.close_factor and not hum_drop:
                 self.is_open = False
