@@ -1,0 +1,37 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Window Guess",
+        "description": "Pick the sensors of one room. Multiple sensors are averaged.",
+        "data": {
+          "name": "Room name",
+          "temperature_sensors": "Temperature sensors",
+          "humidity_sensors": "Humidity sensors (optional)",
+          "window_minutes": "Look-back window",
+          "temp_threshold": "Temperature drop threshold",
+          "humidity_threshold": "Absolute humidity drop threshold"
+        }
+      }
+    },
+    "error": {
+      "no_temperature_sensor": "Select at least one temperature sensor."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "temperature_sensors": "Temperature sensors",
+          "humidity_sensors": "Humidity sensors (optional)",
+          "window_minutes": "Look-back window",
+          "temp_threshold": "Temperature drop threshold",
+          "humidity_threshold": "Absolute humidity drop threshold"
+        }
+      }
+    },
+    "error": {
+      "no_temperature_sensor": "Select at least one temperature sensor."
+    }
+  }
+}
