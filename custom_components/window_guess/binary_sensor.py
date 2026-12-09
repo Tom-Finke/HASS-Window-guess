@@ -28,7 +28,11 @@ class WindowOpenBinarySensor(WindowGuessEntity, BinarySensorEntity):
 
     @property
     def extra_state_attributes(self):
+        m = self._manager
         return {
-            "temperature_rate": self._manager.temp_rate,
-            "humidity_rate": self._manager.hum_rate,
+            "temperature_rate": m.temp_rate,
+            "humidity_rate": m.hum_rate,
+            "absolute_humidity": m.abs_humidity,
+            "humidity_baseline": m.hum_baseline,
+            "trigger": m.detector.trigger if m.is_open else None,
         }

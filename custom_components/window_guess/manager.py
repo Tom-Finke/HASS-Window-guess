@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from collections import deque
 from datetime import datetime, timedelta
 import functools
 import logging
-import math
 from typing import Callable
 
 from homeassistant.config_entries import ConfigEntry
@@ -35,21 +33,10 @@ from .const import (
     DEFAULT_WINDOW_MINUTES,
     DOMAIN,
     MAX_EVENTS,
-    MIN_SPAN_SECONDS,
 )
+from .detector import Detector
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def absolute_humidity(temp_c: float, rh: float) -> float:
-    """Absolute humidity in g/m³ from temperature (°C) and relative humidity (%)."""
-    return (
-        6.112
-        * math.exp(17.67 * temp_c / (temp_c + 243.5))
-        * rh
-        * 2.1674
-        / (273.15 + temp_c)
-    )
 
 
 class WindowGuessManager:
@@ -71,11 +58,13 @@ class WindowGuessManager:
         self.half_factor: float = cfg.get(CONF_HALF_FACTOR, DEFAULT_HALF_FACTOR)
         self.close_factor: float = cfg.get(CONF_CLOSE_FACTOR, DEFAULT_CLOSE_FACTOR)
 
-        # (timestamp, temp °C, absolute humidity g/m³ | None)
-        self._samples: deque[tuple] = deque()
-        self.temp_rate: float | None = None  # °C/h
-        self.hum_rate: float | None = None  # g/m³/h
-        self.is_open: bool = False
+        self.detector = Detector(
+            self.window,
+            self.temp_threshold,
+            self.hum_threshold,
+            self.half_factor,
+            self.close_factor,
+        )
 
         # recorded open->close cycles and the threshold suggestion derived from them
         self.events: list[WindowEvent] = []
@@ -86,9 +75,31 @@ class WindowGuessManager:
         self._current: WindowEvent | None = None
         self._current_start: datetime | None = None
         self._current_start_temp: float | None = None
+        self._current_start_ah: float | None = None
 
         self._listeners: list[Callable[[], None]] = []
         self._unsubs: list[Callable[[], None]] = []
+
+    # --- detector state ---------------------------------------------------
+    @property
+    def is_open(self) -> bool:
+        return self.detector.is_open
+
+    @property
+    def temp_rate(self) -> float | None:
+        return self.detector.temp_rate
+
+    @property
+    def hum_rate(self) -> float | None:
+        return self.detector.hum_rate
+
+    @property
+    def abs_humidity(self) -> float | None:
+        return self.detector.abs_humidity
+
+    @property
+    def hum_baseline(self) -> float | None:
+        return self.detector.hum_baseline
 
     # --- event log & suggestions ----------------------------------------
     def _current_thresholds(self) -> dict[str, float]:
@@ -158,7 +169,6 @@ class WindowGuessManager:
         self, now: datetime, temp: float | None, was_open: bool
     ) -> None:
         if self.is_open and not was_open:
-            trigger = "temp" if self.temp_rate <= -self.temp_threshold else "temp+hum"
             self._current = WindowEvent(
                 start=now.isoformat(),
                 end=None,
@@ -166,10 +176,12 @@ class WindowGuessManager:
                 peak_hum_rate=self.hum_rate,
                 temp_drop=0.0,
                 duration_s=0.0,
-                trigger=trigger,
+                trigger=self.detector.trigger or "temp",
+                hum_drop=0.0 if self.abs_humidity is not None else None,
             )
             self._current_start = now
             self._current_start_temp = temp
+            self._current_start_ah = self.abs_humidity
         elif self._current is None:
             return
         elif self.is_open:
@@ -182,6 +194,9 @@ class WindowGuessManager:
                 ev.peak_hum_rate = self.hum_rate
             if temp is not None and self._current_start_temp is not None:
                 ev.temp_drop = max(ev.temp_drop, self._current_start_temp - temp)
+            ah = self.abs_humidity
+            if ah is not None and self._current_start_ah is not None:
+                ev.hum_drop = max(ev.hum_drop or 0.0, self._current_start_ah - ah)
         elif was_open:
             ev = self._current
             ev.end = now.isoformat()
@@ -260,26 +275,8 @@ class WindowGuessManager:
         record: bool = False,
     ) -> None:
         """Add one sample taken at `now`, recompute rates and the open/closed state."""
-        if temp is not None:
-            ah = absolute_humidity(temp, hum) if hum is not None else None
-            self._samples.append((now, temp, ah))
-
-        cutoff = now - self.window
-        while self._samples and self._samples[0][0] < cutoff:
-            self._samples.popleft()
-
-        self.temp_rate = self.hum_rate = None
-        if len(self._samples) >= 2:
-            first, last = self._samples[0], self._samples[-1]
-            span = (last[0] - first[0]).total_seconds()
-            if span >= MIN_SPAN_SECONDS:
-                hours = span / 3600
-                self.temp_rate = (last[1] - first[1]) / hours
-                if first[2] is not None and last[2] is not None:
-                    self.hum_rate = (last[2] - first[2]) / hours
-
         was_open = self.is_open
-        self._decide()
+        self.detector.step(now, temp, hum)
         if record:
             self._track_event(now, temp, was_open)
 
@@ -292,7 +289,7 @@ class WindowGuessManager:
             return
         entities = [*self.temp_entities, *self.hum_entities]
         end = dt_util.utcnow()
-        start = end - max(self.window * 3, timedelta(hours=1))
+        start = end - self.detector.history_needed - timedelta(minutes=10)
         try:
             states = await get_instance(self.hass).async_add_executor_job(
                 functools.partial(
@@ -325,7 +322,7 @@ class WindowGuessManager:
         idx = {eid: 0 for eid in entities}
         current: dict[str, float | None] = {eid: None for eid in entities}
         t = start
-        self._samples.clear()
+        self.detector.reset()
         while t <= end:
             for eid, tl in timelines.items():
                 while idx[eid] < len(tl) and tl[idx[eid]][0] <= t:
@@ -339,20 +336,3 @@ class WindowGuessManager:
             )
             self._step(t, temp, hum)
             t += timedelta(minutes=1)
-
-    def _decide(self) -> None:
-        if self.temp_rate is None:
-            return  # not enough data: keep previous state
-
-        t_thr = self.temp_threshold
-        h_thr = self.hum_threshold
-        hum_drop = self.hum_rate is not None and self.hum_rate <= -h_thr
-
-        if not self.is_open:
-            # Strong temperature drop, or a moderate one confirmed by humidity drop.
-            if self.temp_rate <= -t_thr or (self.temp_rate <= -t_thr * self.half_factor and hum_drop):
-                self.is_open = True
-        else:
-            # Hysteresis: close once the temperature has stopped falling noticeably.
-            if self.temp_rate > -t_thr * self.close_factor and not hum_drop:
-                self.is_open = False
